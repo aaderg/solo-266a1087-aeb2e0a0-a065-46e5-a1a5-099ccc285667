@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__
+from . import __version__, pcap
 from .core import ArchiveService, READ_CHUNK, Stream, UploadRejected, _peer_gone
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -100,6 +100,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json(200, self.service.status())
             if url.path == "/api/health":
                 return self._send_json(200, {"ok": True, "pid": os.getpid()})
+            if url.path == "/api/pcap/selftest":
+                return self._handle_pcap_selftest()
+            if url.path == "/api/pcap/samples":
+                return self._handle_pcap_samples()
+            if url.path in ("/api/pcap/export", "/api/pcaps/export"):
+                return self._handle_pcap_export_get(url)
+            if url.path.startswith("/api/pcap/samples/"):
+                return self._handle_pcap_sample(url.path[len("/api/pcap/samples/") :])
+            if url.path.startswith("/api/pcap/sample/"):
+                return self._handle_pcap_sample(url.path[len("/api/pcap/sample/") :])
             if url.path.startswith("/api/chunks/"):
                 rest = url.path[len("/api/chunks/"):]
                 if rest.isdigit():
@@ -115,12 +125,20 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_PUT(self) -> None:
-        if urlparse(self.path).path != "/api/chunks":
-            return self._send_error_json(404, "not found")
-        try:
-            return self._handle_upload()
-        except (BrokenPipeError, ConnectionResetError):
-            self.close_connection = True
+        path = urlparse(self.path).path
+        if path == "/api/chunks":
+            try:
+                return self._handle_upload()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+        if path in (
+            "/api/pcap/import", "/api/pcap", "/api/pcaps", "/api/pcaps/import",
+        ):
+            try:
+                return self._handle_pcap_import()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+        return self._send_error_json(404, "not found")
 
     def do_POST(self) -> None:
         try:
@@ -129,6 +147,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._handle_hotfix_post()
             if url.path == "/api/staging":
                 return self._handle_staging_post()
+            if url.path == "/api/pcap/import":
+                return self._handle_pcap_import()
+            if url.path in ("/api/pcap", "/api/pcaps", "/api/pcaps/import"):
+                return self._handle_pcap_import()
+            if url.path in ("/api/pcap/export", "/api/pcaps/export"):
+                return self._handle_pcap_export_post()
+            if url.path == "/api/pcap/selftest":
+                return self._handle_pcap_selftest()
             if url.path == "/api/diagnose/selfcheck":
                 # Mutating on paper only: it submits a deliberately invalid
                 # digest through the verify path and reports that no sequence
@@ -465,6 +491,380 @@ class Handler(BaseHTTPRequestHandler):
                 "number_consumed": after["stored"]["last_seq"] != seq_before,
             },
         )
+
+
+    # ------------------------------------------------------------- pcap API
+    def _send_pcap_error(self, exc: pcap.PcapError, code: int = 422) -> None:
+        self._send_json(
+            code,
+            exc.to_dict(),
+            {"X-Pcap-Rejected": "1", "X-Pcap-Reason": exc.reason},
+        )
+
+    def _handle_pcap_import(self) -> None:
+        label = (
+            self.headers.get("X-Request-Label")
+            or self.headers.get("X-Pcap-Label")
+            or "pcap-import"
+        )
+        length_header = self.headers.get("Content-Length")
+        chunked = (self.headers.get("Transfer-Encoding") or "").lower() == "chunked"
+        total = 0
+        if length_header is not None:
+            try:
+                total = int(length_header)
+            except ValueError:
+                self.close_connection = True
+                return self._send_error_json(400, "Content-Length must be an integer")
+            if total < 0:
+                self.close_connection = True
+                return self._send_error_json(400, "Content-Length must be non-negative")
+        elif not chunked:
+            self.close_connection = True
+            return self._send_error_json(
+                411, "send Content-Length or use chunked encoding for the .pcap body"
+            )
+
+        cancel = threading.Event()
+        queue_future = _in_thread(
+            self.service.open_pcap_job, label, total, self.connection, cancel
+        )
+        try:
+            while not queue_future.done():
+                if self.connection_gone():
+                    cancel.set()
+                    self.close_connection = True
+                    queue_future.exception(timeout=5)
+                    return
+                time.sleep(0.05)
+            job = queue_future.result()
+        except UploadRejected as exc:
+            self.close_connection = self.close_connection or exc.code in (499, 503)
+            return self._send_error_json(exc.code, exc.message)
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            self.close_connection = True
+            return
+
+        ok = False
+        try:
+            ok = self._pump_pcap(job, total, chunked)
+            if not ok:
+                return
+            future = self.service.pcap_finish(job)
+            if future.state != "committed":
+                detail = job.detail or {
+                    "error": future.error,
+                    "reason": job.reason,
+                    "offset": job.offset,
+                    "record": job.record,
+                    "byte_offset": job.byte_offset,
+                }
+                code = future.code or 422
+                return self._send_json(
+                    code,
+                    detail,
+                    {"X-Pcap-Rejected": "1", "X-Pcap-Reason": job.reason or "rejected"},
+                )
+            doc = job.doc
+            self._send_json(
+                201,
+                {
+                    "ok": True,
+                    "kind": "pcap",
+                    "count": len(future.seqs),
+                    "imported": len(future.seqs),
+                    "start_seq": future.seq,
+                    "seq_start": future.seq,
+                    "end_seq": future.seqs[-1] if future.seqs else future.seq,
+                    "seq_end": future.seqs[-1] if future.seqs else future.seq,
+                    "seqs": list(future.seqs),
+                    "seq_list": list(future.seqs),
+                    "pid": os.getpid(),
+                    "records": doc.record_count if doc else job.records,
+                    "packets": doc.packet_count if doc else job.packets,
+                    "groups": doc.group_count if doc else job.groups,
+                    "duplicate_fragments": doc.duplicate_fragments if doc else 0,
+                    "blocks": [b.to_meta() for b in doc.blocks] if doc else [],
+                },
+                {"Location": f"/api/chunks/{future.seq}"},
+            )
+        except pcap.PcapError as exc:
+            # Parsing failed mid-body: the request framing cannot be reused,
+            # so the connection is closed after the structured rejection.
+            self.service.pcap_reject(job, exc)
+            self.close_connection = True
+            try:
+                self._send_pcap_error(exc)
+            except OSError:
+                self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            self.service.pcap_abort(job, "client disconnected")
+            self.close_connection = True
+        except Exception as exc:  # pragma: no cover - defensive
+            self.service.pcap_abort(job, f"handler error: {exc}")
+            traceback.print_exc()
+            try:
+                self._send_error_json(500, "internal error")
+            except OSError:
+                self.close_connection = True
+        finally:
+            if not ok:
+                self.service.pcap_abort(job, "pcap upload incomplete")
+            if self.close_connection or not ok:
+                self.close_connection = True
+
+    def _pump_pcap(self, job, total: int, chunked: bool) -> bool:
+        if chunked:
+            return self._pump_pcap_chunked(job)
+        remaining = total
+        while remaining > 0:
+            piece = self.rfile.read1(min(remaining, READ_CHUNK))
+            if not piece:
+                return False
+            self.service.pcap_feed(job, piece)
+            remaining -= len(piece)
+        return True
+
+    def _pump_pcap_chunked(self, job) -> bool:
+        """Decode an HTTP/1.1 chunked body and feed every payload byte."""
+        while True:
+            line = self._read_line()
+            if line is None:
+                return False
+            if b";" in line:
+                line = line.split(b";", 1)[0]
+            try:
+                size = int(line.strip(), 16)
+            except ValueError:
+                return False
+            if size == 0:
+                while True:
+                    trailer = self._read_line()
+                    if trailer in (None, b""):
+                        break
+                return True
+            while size > 0:
+                piece = self.rfile.read1(min(size, READ_CHUNK))
+                if not piece:
+                    return False
+                self.service.pcap_feed(job, piece)
+                size -= len(piece)
+            if self._read_line() is None:  # CRLF after chunk data
+                return False
+
+    # ------------------------------------------------------------- pcap export
+    def _parse_export_params(self, qs: Dict[str, list]) -> tuple:
+        def first(*names, default=None):
+            for name in names:
+                values = qs.get(name)
+                if values and values[0] != "":
+                    return values[0]
+            return default
+
+        start_raw = first("start", "start_seq", "from", default="1")
+        end_raw = first("end", "end_seq", "to", default=None)
+        mtu_raw = first("mtu", "mtu_size", default="1500")
+        try:
+            start = int(str(start_raw))
+            mtu = int(str(mtu_raw))
+        except (TypeError, ValueError):
+            raise pcap.PcapError(
+                pcap.REASON_BAD_MTU,
+                f"MTU/序号必须是整数（mtu={mtu_raw!r}, start={start_raw!r}）",
+                offset=0,
+            )
+        end = int(end_raw) if end_raw is not None else None
+        return start, end, mtu
+
+    def _handle_pcap_export_get(self, url) -> None:
+        qs = parse_qs(url.query)
+        try:
+            start, end, mtu = self._parse_export_params(qs)
+        except pcap.PcapError as exc:
+            return self._send_pcap_error(exc, 400)
+        self._run_pcap_export(start, end, mtu)
+
+    def _handle_pcap_export_post(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self._read_exact(length) if length else b""
+        try:
+            payload = json.loads(body or b"{}")
+            qs = {k: [str(v)] for k, v in payload.items()}
+            start, end, mtu = self._parse_export_params(qs)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            return self._send_error_json(400, f"body must be JSON with start/end/mtu: {exc}")
+        except pcap.PcapError as exc:
+            return self._send_pcap_error(exc, 400)
+        self._run_pcap_export(start, end, mtu)
+
+    def _run_pcap_export(self, start: int, end: Optional[int], mtu: int) -> None:
+        if not (pcap.MTU_MIN <= mtu <= pcap.MTU_MAX):
+            return self._send_pcap_error(
+                pcap.PcapError(
+                    pcap.REASON_BAD_MTU,
+                    f"MTU={mtu} 超出允许范围 {pcap.MTU_MIN}～{pcap.MTU_MAX}",
+                    offset=0,
+                    extra={"mtu": mtu, "min": pcap.MTU_MIN, "max": pcap.MTU_MAX},
+                ),
+                400,
+            )
+        chunks = self.service.volume.snapshot()
+        if not chunks:
+            return self._send_error_json(404, "archive is empty; nothing to export")
+        last_seq = chunks[-1].seq
+        if end is None:
+            end = last_seq
+        if start < 1 or end < start:
+            return self._send_json(
+                400,
+                {
+                    "error": f"invalid sequence range start={start} end={end}",
+                    "reason": "bad_range",
+                    "start": start,
+                    "end": end,
+                    "last_seq": last_seq,
+                },
+            )
+        by_seq = {c.seq: c for c in chunks}
+        selected = []
+        for seq in range(start, end + 1):
+            chunk = by_seq.get(seq)
+            if chunk is None:
+                return self._send_json(
+                    400,
+                    pcap.PcapError(
+                        pcap.REASON_MISSING_SEQ,
+                        f"导出区间 {start}..{end} 缺号：序号 {seq} 未归档",
+                        offset=0,
+                        extra={"missing_seq": seq, "start": start, "end": end},
+                    ).to_dict(),
+                    {"X-Pcap-Rejected": "1", "X-Pcap-Reason": pcap.REASON_MISSING_SEQ},
+                )
+            selected.append(chunk)
+        try:
+            total_len, record_count = pcap.export_pcap_plan(
+                [c.length for c in selected], mtu
+            )
+        except pcap.PcapError as exc:
+            code = 422 if exc.reason == pcap.REASON_BLOCK_TOO_LARGE else 400
+            return self._send_pcap_error(exc, code)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.tcpdump.pcap")
+        self.send_header("Content-Length", str(total_len))
+        self.send_header(
+            "Content-Disposition",
+            f'attachment; filename="archive-{start}-{end}-mtu{mtu}.pcap"',
+        )
+        self.send_header("X-Pcap-Blocks", str(len(selected)))
+        self.send_header("X-Pcap-Records", str(record_count))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        try:
+            self.wfile.write(pcap.pcap_global_header())
+            record_index = 0
+            base_ts = 1700000000
+            for block_index, chunk in enumerate(selected):
+                path = self.service.volume.block_file(chunk.seq)
+                if path is None:
+                    raise FileNotFoundError(f"block file for seq {chunk.seq} missing")
+                with open(path, "rb") as fh:
+                    payload = fh.read()
+                frames = pcap.fragment_udp_payload(
+                    payload, mtu, ip_id=(block_index + 1) & 0xFFFF
+                )
+                for frame in frames:
+                    micros = record_index * 1000
+                    record = pcap.pcap_record(
+                        frame,
+                        ts_sec=base_ts + micros // 1_000_000,
+                        ts_usec=micros % 1_000_000,
+                    )
+                    self.wfile.write(record)
+                    record_index += 1
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except OSError as exc:
+            self.close_connection = True
+            try:
+                self._send_error_json(500, f"export read/write failed: {exc}")
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------- pcap samples
+    def _handle_pcap_samples(self) -> None:
+        self._send_json(200, {"samples": pcap.sample_catalog()})
+
+    def _handle_pcap_sample(self, name: str) -> None:
+        if name.endswith(".pcap"):
+            name = name[: -len(".pcap")]
+        try:
+            body = pcap.build_sample(name)
+        except KeyError:
+            return self._send_error_json(404, f"unknown pcap sample: {name}")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.tcpdump.pcap")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header(
+            "Content-Disposition", f'attachment; filename="{name}.pcap"'
+        )
+        self.send_header("X-Pcap-Sample", name)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _handle_pcap_selftest(self) -> None:
+        """Parse every bundled malformed sample and compare against its reason.
+
+        Parse-only: never touches the volume and never consumes a sequence.
+        """
+        results = []
+        all_ok = True
+        for name, (_title, expected) in pcap.MALFORMED_SAMPLES.items():
+            raw = pcap.build_malformed_sample(name)
+            try:
+                doc = pcap.parse_pcap_bytes(raw)
+                actual = "accepted"
+                ok = False
+                offset = None
+                blocks = len(doc.blocks)
+            except pcap.PcapError as exc:
+                actual = exc.reason
+                ok = exc.reason == expected
+                offset = exc.offset
+                blocks = 0
+            all_ok = all_ok and ok
+            results.append(
+                {
+                    "name": name,
+                    "expected": expected,
+                    "actual": actual,
+                    "ok": ok,
+                    "offset": offset,
+                    "blocks": blocks,
+                }
+            )
+        try:
+            interleaved = pcap.parse_pcap_bytes(pcap.build_interleaved_sample())
+            inter_view = {
+                "name": pcap.INTERLEAVED_SAMPLE,
+                "ok": len(interleaved.blocks) == 4,
+                "blocks": len(interleaved.blocks),
+                "records": interleaved.record_count,
+                "duplicate_fragments": interleaved.duplicate_fragments,
+            }
+        except pcap.PcapError as exc:
+            inter_view = {
+                "name": pcap.INTERLEAVED_SAMPLE,
+                "ok": False,
+                "actual": exc.reason,
+                "offset": exc.offset,
+            }
+        all_ok = all_ok and inter_view["ok"]
+        self._send_json(200, {"ok": all_ok, "malformed": results, "interleaved": inter_view})
 
 
 class _Server(ThreadingHTTPServer):

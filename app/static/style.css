@@ -73,3 +73,19 @@ pre#diag {
 }
 footer { color: var(--muted); font-size: 12px; padding: 0 24px 28px; }
 code { color: var(--accent); }
+.pcap-result {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  padding: 10px 12px; font-size: 12px; max-height: 280px; overflow: auto;
+  margin: 0 0 12px; white-space: pre-wrap; word-break: break-all; color: var(--text);
+}
+.pcap-samples { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
+.pcap-samples .sample-chip {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+  border-radius: 999px; padding: 3px 10px; font-size: 11.5px; cursor: pointer; font-family: inherit;
+}
+.pcap-samples .sample-chip:hover { border-color: var(--accent); color: var(--accent); }
+.pcap-samples .sample-chip.valid { border-color: var(--good); color: var(--good); }
+.pcap-samples .sample-chip.ok { border-color: var(--good); color: var(--good); cursor: default; }
+.pcap-samples .sample-chip.bad { border-color: var(--bad); color: var(--bad); cursor: default; }
+#pcap-file { font-size: 12px; color: var(--muted); max-width: 260px; }
+#pcap-label { width: 100%; }

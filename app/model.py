@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict
+from dataclasses import dataclass, field
+from typing import Dict, List
 
 
 @dataclass
@@ -43,6 +43,7 @@ class Future:
     state: str = "pending"  # pending | committed | failed
     error: str = ""
     code: int = 0
+    seqs: list = field(default_factory=list)  # multi-block pcap imports
 
     def to_dict(self) -> Dict:
-        return {"seq": self.seq, "state": self.state, "error": self.error}
+        return {"seq": self.seq, "state": self.state, "error": self.error, "seqs": self.seqs}

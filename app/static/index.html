@@ -85,6 +85,48 @@
   </table>
 </section>
 
+<section class="panel" id="pcap-panel">
+  <h2>PCAP 重组归档 · 微秒抓包 / 大小端 / 以太网 IPv4·UDP</h2>
+  <p class="hint">流式导入经典微秒 <code>.pcap</code>（魔数 a1b2c3d4 / d4c3b2a1，链路类型 Ethernet）：去帧尾填充后按 IP 分片键重组、以四元组标记 UDP 流，等字节重叠合并，校验 IPv4 头与非零 UDP 校验和；整包合法才按「凑齐序」原子入卷并发放连续号。导出按起止序号与 MTU（68～65535）重新 IP 分片。导入与普通块上传共用写槽、热修开关与暂存内存上限。</p>
+  <div class="grid">
+    <label>选择 .pcap 文件
+      <input type="file" id="pcap-file" accept=".pcap,application/vnd.tcpdump.pcap">
+    </label>
+    <label>展示标签
+      <input type="text" id="pcap-label" placeholder="可选，默认文件名">
+    </label>
+    <label>导出起始序号
+      <input type="number" id="pcap-start" min="1" step="1" value="1">
+    </label>
+    <label>导出结束序号
+      <input type="number" id="pcap-end" min="1" step="1" placeholder="默认最后一块">
+    </label>
+    <label>导出 MTU（68～65535）
+      <input type="number" id="pcap-mtu" min="68" max="65535" step="1" value="1500">
+    </label>
+  </div>
+  <div class="row">
+    <button id="btn-pcap-import">流式导入选中文件</button>
+    <button id="btn-pcap-export" class="secondary">按区间导出 .pcap</button>
+    <button id="btn-pcap-slow-sample" class="secondary">交错分片慢流导入样例</button>
+    <button id="btn-pcap-selftest" class="secondary">畸形样包体检</button>
+    <span class="grow"></span>
+    <span class="note" id="pcap-note"></span>
+  </div>
+  <div class="bar" id="pcap-progress-wrap" style="display:none;margin-bottom:10px"><i id="pcap-progress" style="width:0%"></i></div>
+  <pre id="pcap-result" class="pcap-result" style="display:none"></pre>
+  <div class="pcap-samples" id="pcap-samples"></div>
+  <table id="pcap-jobs">
+    <thead><tr>
+      <th>任务</th><th>标签</th><th>状态</th><th>占槽</th>
+      <th>实收 / 总字节</th><th>记录 / 包</th><th>重组组 / 未齐</th><th>已凑块</th>
+      <th>内存 / 溢出</th><th>停顿</th><th>序号 / 原因</th>
+    </tr></thead>
+    <tbody></tbody>
+  </table>
+  <p class="empty" id="pcap-jobs-empty">当前无 PCAP 导入任务</p>
+</section>
+
 <section class="panel">
   <h2>只读诊断</h2>
   <div class="row"><button id="btn-refresh" class="secondary">刷新诊断</button><span class="note" id="diag-note"></span></div>
@@ -93,6 +135,8 @@
 
 <footer>
   <span>块序号即读取地址：<code>/api/chunks/&lt;seq&gt;</code></span>
+  <span> · PCAP 导入 <code>PUT /api/pcap/import</code></span>
+  <span> · PCAP 导出 <code>GET /api/pcap/export?start=&amp;end=&amp;mtu=</code></span>
 </footer>
 <script src="/app.js"></script>
 </body>

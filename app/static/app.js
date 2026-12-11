@@ -426,6 +426,39 @@
 
     $("#btn-hotfix-off").disabled = !st.hotfix_enabled;
     $("#btn-hotfix-on").disabled = !!st.hotfix_enabled;
+
+    renderPcapJobs(st);
+    if (st.stored && st.stored.last_seq) {
+      $("#pcap-end").placeholder = `默认最后 #${st.stored.last_seq}`;
+    }
+  }
+
+  function renderPcapJobs(st) {
+    const tb = tbody("#pcap-jobs");
+    const jobs = st.pcap_jobs || [];
+    tb.innerHTML = jobs.map((j) => {
+      const pct = j.total ? Math.min(100, (100 * j.received) / j.total) : 0;
+      const seqCell = j.seq >= 0
+        ? `<a href="/api/chunks/${j.seq}" target="_blank">#${j.seq}${j.seqs && j.seqs.length > 1 ? `–#${j.seqs[j.seqs.length - 1]}` : ""}</a>`
+        : (j.error
+          ? `<span class="tag bad" title="${esc(j.error)}">${esc(j.reason || j.error.slice(0, 28))}</span>`
+          : "–");
+      return `<tr>
+        <td>${j.id}</td>
+        <td>${esc(j.label)}</td>
+        <td>${tagFor(j.state)}</td>
+        <td>${j.slot ? '<span class="tag info">占用</span>' : (st.hotfix_enabled ? '<span class="tag good">免槽</span>' : "–")}</td>
+        <td>${fmtBytes(j.received)}${j.total ? ` / ${fmtBytes(j.total)}` : ""}
+          <div class="bar"><i style="width:${pct.toFixed(1)}%"></i></div></td>
+        <td>${j.records} / ${j.packets}</td>
+        <td>${j.groups} / <span class="${j.incomplete ? "tag warn" : ""}">${j.incomplete}</span></td>
+        <td>${j.blocks}</td>
+        <td>${fmtBytes(j.mem_bytes + j.spill_bytes)}<div class="note">内存 ${fmtBytes(j.mem_bytes)} · 溢出 ${fmtBytes(j.spill_bytes)}</div></td>
+        <td>${j.stall_ms > 0 ? `<span class="tag ${j.stall_ms > 1200 ? "bad" : "warn"}">${fmtMs(j.stall_ms)}</span>` : "–"}</td>
+        <td>${seqCell}</td>
+      </tr>`;
+    }).join("");
+    $("#pcap-jobs-empty").style.display = jobs.length ? "none" : "block";
   }
 
   function tagFor(state) {
@@ -494,6 +527,8 @@
         staging: st.staging,
         batches: st.batches,
         queued: st.queued,
+        pcap: st.pcap,
+        pcap_jobs: st.pcap_jobs,
         stored: st.stored,
         volume_bytes: st.volume_bytes,
         streams: st.streams,
@@ -540,6 +575,195 @@
     }).catch((err) => { entry.state = "失败"; entry.error = err.message; renderLoads(); });
   });
   $("#btn-refresh").addEventListener("click", refreshDiag);
+
+  // ------------------------------------------------------------- pcap console
+  const pcapNoteEl = $("#pcap-note");
+  const pcapNote = (text, bad = false) => note(pcapNoteEl, text, bad);
+  const pcapResultEl = $("#pcap-result");
+  const pcapProgressWrap = $("#pcap-progress-wrap");
+  const pcapProgressBar = $("#pcap-progress");
+
+  function pcapShowResult(obj, bad = false) {
+    pcapResultEl.style.display = "block";
+    pcapResultEl.style.borderColor = bad ? "var(--bad)" : "var(--good)";
+    pcapResultEl.textContent = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
+  }
+  function pcapSetProgress(frac) {
+    pcapProgressWrap.style.display = "block";
+    pcapProgressBar.style.width = `${Math.max(0, Math.min(100, frac * 100)).toFixed(1)}%`;
+  }
+  function pcapClearProgressLater() {
+    setTimeout(() => {
+      pcapProgressWrap.style.display = "none";
+      pcapProgressBar.style.width = "0%";
+    }, 1200);
+  }
+
+  /** Stream already-loaded bytes through a chunked fetch body (paced optional). */
+  async function pcapSendBytes(bytes, label, { chunk = 32768, delay = 0 } = {}) {
+    let off = 0;
+    const total = bytes.length;
+    const body = new ReadableStream({
+      async pull(controller) {
+        if (off >= total) { controller.close(); return; }
+        if (delay > 0) await sleep(delay);
+        const piece = bytes.subarray(off, Math.min(total, off + chunk));
+        off += piece.length;
+        pcapSetProgress(off / total);
+        controller.enqueue(piece);
+      },
+      cancel() {},
+    });
+    const res = await fetch("/api/pcap/import", {
+      method: "PUT",
+      headers: { "X-Request-Label": label, "Content-Type": "application/vnd.tcpdump.pcap" },
+      body,
+      duplex: "half",
+    });
+    const data = await res.json().catch(() => ({}));
+    return { status: res.status, ok: res.ok, data };
+  }
+
+  function pcapReport(label, r) {
+    if (r.ok) {
+      const d = r.data;
+      pcapShowResult({
+        导入: label,
+        HTTP: r.status,
+        块数: d.count,
+        序号: d.seqs,
+        记录数: d.records,
+        重组组: d.groups,
+        合并重传片: d.duplicate_fragments,
+        块明细: d.blocks,
+      }, false);
+      pcapNote(`「${label}」已入卷：#${d.start_seq}..#${d.end_seq}，共 ${d.count} 块`, false);
+    } else {
+      pcapShowResult(r.data, true);
+      pcapNote(
+        `「${label}」整包拒收（HTTP ${r.status}）：${r.data.reason || r.data.error || "?"} @offset=${r.data.offset ?? "?"}`,
+        true,
+      );
+    }
+  }
+
+  async function pcapImportFile() {
+    const file = $("#pcap-file").files && $("#pcap-file").files[0];
+    if (!file) { pcapNote("请先选择一个 .pcap 文件", true); return; }
+    const label = $("#pcap-label").value.trim() || file.name;
+    pcapNote(`正在流式上传 ${file.name}（${fmtBytes(file.size)}）…`);
+    pcapSetProgress(0);
+    try {
+      // A File body is streamed by the browser without buffering the whole
+      // capture in page memory; server-side progress appears in the table.
+      const res = await fetch("/api/pcap/import", {
+        method: "PUT",
+        headers: { "X-Request-Label": label },
+        body: file,
+      });
+      const data = await res.json().catch(() => ({}));
+      pcapReport(label, { status: res.status, ok: res.ok, data });
+    } catch (err) {
+      pcapShowResult(String(err), true);
+      pcapNote(err.message, true);
+    } finally {
+      pcapClearProgressLater();
+      pollStatus();
+    }
+  }
+
+  async function pcapExport() {
+    const start = parseInt($("#pcap-start").value, 10);
+    const endRaw = parseInt($("#pcap-end").value, 10);
+    const mtu = parseInt($("#pcap-mtu").value, 10);
+    if (!(start >= 1)) { pcapNote("起始序号必须 ≥ 1", true); return; }
+    if (!(mtu >= 68 && mtu <= 65535)) { pcapNote("MTU 必须是 68～65535 的整数", true); return; }
+    const q = new URLSearchParams({ start: String(start), mtu: String(mtu) });
+    if (Number.isFinite(endRaw)) q.set("end", String(endRaw));
+    pcapNote("正在按区间流式导出…");
+    try {
+      const res = await fetch(`/api/pcap/export?${q.toString()}`);
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        pcapShowResult(d, true);
+        pcapNote(`导出被拒 HTTP ${res.status}：${d.reason || d.error || "?"}`, true);
+        return;
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get("Content-Disposition") || "";
+      const m = /filename="?([^"]+)"?/.exec(cd);
+      const name = m ? m[1]
+        : `archive-${start}-${Number.isFinite(endRaw) ? endRaw : "last"}-mtu${mtu}.pcap`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      pcapShowResult({
+        导出文件: name, 字节: blob.size,
+        记录数: res.headers.get("X-Pcap-Records"),
+        块数: res.headers.get("X-Pcap-Blocks"), MTU: mtu,
+      }, false);
+      pcapNote(`已导出 ${name}（${fmtBytes(blob.size)}，${res.headers.get("X-Pcap-Records")} 条记录）`);
+    } catch (err) {
+      pcapNote(err.message, true);
+    }
+  }
+
+  async function pcapLoadSample(name, { slow = false } = {}) {
+    pcapNote(`正在取样例 ${name}…`);
+    const res = await fetch(`/api/pcap/samples/${encodeURIComponent(name)}.pcap`);
+    if (!res.ok) { pcapNote(`样例下载失败 HTTP ${res.status}`, true); return; }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    const label = `sample:${name}${slow ? "-slow" : ""}`;
+    // Slow mode paces tiny chunks so the diagnostics table catches 未齐分片.
+    const r = slow
+      ? await pcapSendBytes(bytes, label, { chunk: 128, delay: 45 })
+      : await pcapSendBytes(bytes, label, { chunk: 65536, delay: 0 });
+    pcapReport(label, r);
+    pollStatus();
+  }
+
+  async function pcapSelftest() {
+    pcapNote("正在对全部畸形样包做解析体检（不落卷、不占号）…");
+    try {
+      const res = await fetch("/api/pcap/selftest");
+      const d = await res.json();
+      const bad = (d.malformed || []).filter((r) => !r.ok);
+      pcapShowResult(d, !d.ok);
+      pcapNote(
+        d.ok
+          ? `体检通过：${d.malformed.length} 个畸形样包全部按预期原因+偏移拒收，交错样例重组出 ${d.interleaved.blocks} 块`
+          : `体检发现 ${bad.length} 个不符：${bad.map((b) => b.name).join(", ")}`,
+        !d.ok,
+      );
+    } catch (err) {
+      pcapNote(err.message, true);
+    }
+  }
+
+  async function pcapRenderSamples() {
+    try {
+      const res = await fetch("/api/pcap/samples", { cache: "no-store" });
+      const d = await res.json();
+      const wrap = $("#pcap-samples");
+      wrap.innerHTML = "";
+      for (const s of d.samples) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sample-chip " + (s.kind === "valid" ? "valid" : "");
+        btn.textContent = s.kind === "valid" ? `▶ ${s.title}` : `✗ ${s.name}`;
+        btn.title = s.title + (s.reason ? `（预期原因 ${s.reason}）` : "");
+        btn.addEventListener("click", () => pcapLoadSample(s.name));
+        wrap.appendChild(btn);
+      }
+    } catch { /* connectivity is shown by the status dot */ }
+  }
+
+  $("#btn-pcap-import").addEventListener("click", pcapImportFile);
+  $("#btn-pcap-export").addEventListener("click", pcapExport);
+  $("#btn-pcap-slow-sample").addEventListener("click", () => pcapLoadSample("interleaved", { slow: true }));
+  $("#btn-pcap-selftest").addEventListener("click", pcapSelftest);
+  pcapRenderSamples();
 
   pollStatus();
   setInterval(pollStatus, 700);
